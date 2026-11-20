@@ -1,4 +1,5 @@
-// Display backend for the ESP32-S3 build: an ST7789 (240x320) or ST7796 (320x480) SPI panel, used landscape.
+// Display backend for the ESP32-S3 build: an ST7789 (240x320) or ST7796 (320x480) SPI panel, or on the
+// JC3248W535 its AXS15231B (320x480) over QSPI, used landscape.
 //
 // The transport, the panel bring-up and the reduction follow the author's earlier S3 port (np2 espresso,
 // lcd_st7789.cpp): esp_lcd's SPI panel IO only, our own init sequence and pixel push (12-bit RGB444 on the
@@ -14,6 +15,15 @@
 //
 // Byte order: SPI puts the high byte on the wire first while RGB565 sits in memory little-endian, so pixels are
 // swapped as the output band is built; the RGB444 packer produces wire order directly.
+//
+// The AXS15231B (BRD_LCD_AXS15231B) differs in three ways, all kept to this file:
+//   - Over QSPI every command is framed: 02h, 00h, the command, 00h (one line) for a command and its parameters,
+//     32h, 00h, 2Ch / 3Ch, 00h (then four lines) for pixels.
+//   - Over QSPI it is not trusted with partial windows (the row address is reported to be ignored). So nothing is
+//     sent in pieces: the panel's picture is kept whole in PSRAM (s_shadow, landscape), every drawing goes there,
+//     and present() sends all of it, from the top, the way Arduino_GFX's canvas does on this board.
+//   - It is a portrait panel whose rotation is not used: present() turns the landscape picture as it packs the
+//     bands. The touch side reports portrait coordinates too, turned the same way (lcd_touch_to_ui).
 
 #include <string.h>
 
@@ -46,16 +56,18 @@ extern "C" int ets_printf(const char *fmt, ...);
 #define DST_H_MAX 300
 
 // ---- panels -------------------------------------------------------------------------------------------------
-#define PANEL_ST7789  0
-#define PANEL_ST7796  1
-#define PANEL_COUNT   2
+#define PANEL_ST7789     0
+#define PANEL_ST7796     1
+#define PANEL_AXS15231B  2   // the JC3248W535's own panel; never chosen through NVS
+#define PANEL_COUNT      2   // the ones the NVS "panel" key may name
 static const struct {
     const char *name;
     int  w, h;          // native (portrait); landscape is these swapped
     bool has_rgb444;    // the ST7796's COLMOD offers 65K/262K only - no 12-bit at all
-} s_panels[PANEL_COUNT] = {
+} s_panels[PANEL_COUNT + 1] = {
     { "ST7789 320x240", 240, 320, true  },
     { "ST7796 480x320", 320, 480, false },
+    { "AXS15231B 480x320", 320, 480, false },
 };
 static int s_panel = PANEL_ST7789;   // the next boot's choice (NVS "panel")
 static int s_panel_run = PANEL_ST7789;   // the one brought up now
@@ -84,21 +96,112 @@ static volatile int s_rgb444 = RGB444_DEFAULT;
 static bool io_create(int mhz) {
     esp_lcd_panel_io_spi_config_t cfg = {};
     cfg.cs_gpio_num       = BRD_LCD_CS;
-    cfg.dc_gpio_num       = BRD_LCD_DC;
-    cfg.spi_mode          = 0;
     cfg.pclk_hz           = (unsigned)mhz * 1000000u;
     cfg.trans_queue_depth = 1;
-    cfg.lcd_cmd_bits      = 8;
     cfg.lcd_param_bits    = 8;
+#if BRD_LCD_AXS15231B
+    cfg.dc_gpio_num       = -1;
+    cfg.spi_mode          = 0;
+    cfg.lcd_cmd_bits      = 32;      // the QSPI framing: opcode, 00h, command, 00h
+    cfg.flags.quad_mode   = 1;
+#else
+    cfg.dc_gpio_num       = BRD_LCD_DC;
+    cfg.spi_mode          = 0;
+    cfg.lcd_cmd_bits      = 8;
+#endif
     return esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)BRD_LCD_HOST, &cfg, &s_io) == ESP_OK;
 }
 
-static inline void cmd(uint8_t c) { esp_lcd_panel_io_tx_param(s_io, c, NULL, 0); }
-static inline void cmd1(uint8_t c, uint8_t a) { esp_lcd_panel_io_tx_param(s_io, c, &a, 1); }
+// The command word: the plain command on the SPI panels, framed for the AXS15231B's QSPI (02h: a command and its
+// parameters on one line; 32h: pixels on four).
+static inline int cmd_word(uint8_t c) { return BRD_LCD_AXS15231B ? (0x02 << 24) | (c << 8) : c; }
+static inline int pix_word(uint8_t c) { return BRD_LCD_AXS15231B ? (0x32 << 24) | (c << 8) : c; }
+
+static inline void cmd(uint8_t c) { esp_lcd_panel_io_tx_param(s_io, cmd_word(c), NULL, 0); }
+static inline void cmd1(uint8_t c, uint8_t a) { esp_lcd_panel_io_tx_param(s_io, cmd_word(c), &a, 1); }
+static inline void cmdn(uint8_t c, const uint8_t *p, size_t n) { esp_lcd_panel_io_tx_param(s_io, cmd_word(c), p, n); }
+
+#if BRD_LCD_AXS15231B
+// The sequence the JC3248W535 is known to come up with: Arduino_GFX's axs15231b_320480_type1_init_operations, the
+// one its JC3248W535 board definition names. (Espressif's default sequence for the AXS15231B, which opens the vendor
+// registers with BBh ... 5Ah A5h and writes other values into them, left this panel showing white vertical stripes.)
+static const struct { uint8_t cmd; uint8_t n; uint8_t data[31]; } s_axs_init[] = {
+    {0xA0, 17, {0xC0, 0x10, 0x00, 0x02, 0x00, 0x00, 0x04, 0x3F, 0x20, 0x05, 0x3F, 0x3F, 0x00, 0x00, 0x00, 0x00,
+                0x00}},
+    {0xA2, 31, {0x30, 0x3C, 0x24, 0x14, 0xD0, 0x20, 0xFF, 0xE0, 0x40, 0x19, 0x80, 0x80, 0x80, 0x20, 0xF9, 0x10, 0x02,
+                0xFF, 0xFF, 0xF0, 0x90, 0x01, 0x32, 0xA0, 0x91, 0xE0, 0x20, 0x7F, 0xFF, 0x00, 0x5A}},
+    {0xD0, 30, {0xE0, 0x40, 0x51, 0x24, 0x08, 0x05, 0x10, 0x01, 0x20, 0x15, 0xC2, 0x42, 0x22, 0x22, 0xAA, 0x03, 0x10,
+                0x12, 0x60, 0x14, 0x1E, 0x51, 0x15, 0x00, 0x8A, 0x20, 0x00, 0x03, 0x3A, 0x12}},
+    {0xA3, 22, {0xA0, 0x06, 0xAA, 0x00, 0x08, 0x02, 0x0A, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+                0x04, 0x04, 0x00, 0x55, 0x55}},
+    {0xC1, 30, {0x31, 0x04, 0x02, 0x02, 0x71, 0x05, 0x24, 0x55, 0x02, 0x00, 0x41, 0x00, 0x53, 0xFF, 0xFF, 0xFF, 0x4F,
+                0x52, 0x00, 0x4F, 0x52, 0x00, 0x45, 0x3B, 0x0B, 0x02, 0x0D, 0x00, 0xFF, 0x40}},
+    {0xC3, 11, {0x00, 0x00, 0x00, 0x50, 0x03, 0x00, 0x00, 0x00, 0x01, 0x80, 0x01}},
+    {0xC4, 29, {0x00, 0x24, 0x33, 0x80, 0x00, 0xEA, 0x64, 0x32, 0xC8, 0x64, 0xC8, 0x32, 0x90, 0x90, 0x11, 0x06, 0xDC,
+                0xFA, 0x00, 0x00, 0x80, 0xFE, 0x10, 0x10, 0x00, 0x0A, 0x0A, 0x44, 0x50}},
+    {0xC5, 23, {0x18, 0x00, 0x00, 0x03, 0xFE, 0x3A, 0x4A, 0x20, 0x30, 0x10, 0x88, 0xDE, 0x0D, 0x08, 0x0F, 0x0F, 0x01,
+                0x3A, 0x4A, 0x20, 0x10, 0x10, 0x00}},
+    {0xC6, 20, {0x05, 0x0A, 0x05, 0x0A, 0x00, 0xE0, 0x2E, 0x0B, 0x12, 0x22, 0x12, 0x22, 0x01, 0x03, 0x00, 0x3F, 0x6A,
+                0x18, 0xC8, 0x22}},
+    {0xC7, 20, {0x50, 0x32, 0x28, 0x00, 0xA2, 0x80, 0x8F, 0x00, 0x80, 0xFF, 0x07, 0x11, 0x9C, 0x67, 0xFF, 0x24, 0x0C,
+                0x0D, 0x0E, 0x0F}},
+    {0xC9, 4, {0x33, 0x44, 0x44, 0x01}},
+    {0xCF, 27, {0x2C, 0x1E, 0x88, 0x58, 0x13, 0x18, 0x56, 0x18, 0x1E, 0x68, 0x88, 0x00, 0x65, 0x09, 0x22, 0xC4, 0x0C,
+                0x77, 0x22, 0x44, 0xAA, 0x55, 0x08, 0x08, 0x12, 0xA0, 0x08}},
+    {0xD5, 30, {0x40, 0x8E, 0x8D, 0x01, 0x35, 0x04, 0x92, 0x74, 0x04, 0x92, 0x74, 0x04, 0x08, 0x6A, 0x04, 0x46, 0x03,
+                0x03, 0x03, 0x03, 0x82, 0x01, 0x03, 0x00, 0xE0, 0x51, 0xA1, 0x00, 0x00, 0x00}},
+    {0xD6, 30, {0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE, 0x93, 0x00, 0x01, 0x83, 0x07, 0x07, 0x00, 0x07, 0x07,
+                0x00, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x00, 0x84, 0x00, 0x20, 0x01, 0x00}},
+    {0xD7, 19, {0x03, 0x01, 0x0B, 0x09, 0x0F, 0x0D, 0x1E, 0x1F, 0x18, 0x1D, 0x1F, 0x19, 0x40, 0x8E, 0x04, 0x00, 0x20,
+                0xA0, 0x1F}},
+    {0xD8, 12, {0x02, 0x00, 0x0A, 0x08, 0x0E, 0x0C, 0x1E, 0x1F, 0x18, 0x1D, 0x1F, 0x19}},
+    {0xD9, 12, {0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F}},
+    {0xDD, 12, {0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F}},
+    {0xDF, 8, {0x44, 0x73, 0x4B, 0x69, 0x00, 0x0A, 0x02, 0x90}},
+    {0xE0, 17, {0x3B, 0x28, 0x10, 0x16, 0x0C, 0x06, 0x11, 0x28, 0x5C, 0x21, 0x0D, 0x35, 0x13, 0x2C, 0x33, 0x28,
+                0x0D}},
+    {0xE1, 17, {0x37, 0x28, 0x10, 0x16, 0x0B, 0x06, 0x11, 0x28, 0x5C, 0x21, 0x0D, 0x35, 0x14, 0x2C, 0x33, 0x28,
+                0x0F}},
+    {0xE2, 17, {0x3B, 0x07, 0x12, 0x18, 0x0E, 0x0D, 0x17, 0x35, 0x44, 0x32, 0x0C, 0x14, 0x14, 0x36, 0x3A, 0x2F,
+                0x0D}},
+    {0xE3, 17, {0x37, 0x07, 0x12, 0x18, 0x0E, 0x0D, 0x17, 0x35, 0x44, 0x32, 0x0C, 0x14, 0x14, 0x36, 0x32, 0x2F,
+                0x0F}},
+    {0xE4, 17, {0x3B, 0x07, 0x12, 0x18, 0x0E, 0x0D, 0x17, 0x39, 0x44, 0x2E, 0x0C, 0x14, 0x14, 0x36, 0x3A, 0x2F,
+                0x0D}},
+    {0xE5, 17, {0x37, 0x07, 0x12, 0x18, 0x0E, 0x0D, 0x17, 0x39, 0x44, 0x2E, 0x0C, 0x14, 0x14, 0x36, 0x3A, 0x2F,
+                0x0F}},
+    {0xA4, 16, {0x85, 0x85, 0x95, 0x82, 0xAF, 0xAA, 0xAA, 0x80, 0x10, 0x30, 0x40, 0x40, 0x20, 0xFF, 0x60, 0x30}},
+    {0xA4, 4, {0x85, 0x85, 0x95, 0x85}},
+    {0xBB, 8, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+};
+
+// As Arduino_GFX brings it up: software reset, the sequence, sleep out, display on, inversion off, MADCTL for the
+// native portrait in RGB order. Then, unlike there, idle mode off and the colour mode set outright: without these
+// two, games' 16 colours came out looking like 8.
+static void panel_init_axs(void) {
+    cmd(0x01);                            // SWRESET (the reset line is not wired)
+    vTaskDelay(pdMS_TO_TICKS(200));
+    for (size_t i = 0; i < sizeof(s_axs_init) / sizeof(s_axs_init[0]); i++)
+        cmdn(s_axs_init[i].cmd, s_axs_init[i].data, s_axs_init[i].n);
+    cmd1(0x11, 0x00);                     // SLPOUT
+    vTaskDelay(pdMS_TO_TICKS(200));
+    cmd1(0x29, 0x00);                     // DISPON
+    vTaskDelay(pdMS_TO_TICKS(100));
+    cmd(0x20);                            // INVOFF
+    cmd1(0x36, 0x00);                     // MADCTL
+    cmd(0x38);                            // IDMOFF: full colour, not the 8-colour idle mode
+    cmd1(0x3A, 0x55);                     // COLMOD: 16 bit
+    s_panel12 = 0;
+}
+#endif
 
 static void panel_init(void) {
+#if BRD_LCD_AXS15231B
+    panel_init_axs();
+    return;
+#endif
     const bool is96 = (s_panel_run == PANEL_ST7796);
-#if BRD_LCD_RST >= 0
+#if !BRD_LCD_AXS15231B && BRD_LCD_RST >= 0
     // Some ST7796 modules ignore SWRESET until they have seen a real RESET pulse after power-up.
     gpio_set_direction((gpio_num_t)BRD_LCD_RST, GPIO_MODE_OUTPUT);
     gpio_set_level((gpio_num_t)BRD_LCD_RST, 0);
@@ -143,26 +246,96 @@ static void lcd_load_nvs(void) {
 }
 
 // ---- address window + band push -------------------------------------------------------------------------------
+#if !BRD_LCD_AXS15231B
 static void set_window(int x, int y, int w, int h) {
     uint8_t p[4];
     p[0] = (uint8_t)(x >> 8); p[1] = (uint8_t)x;
     p[2] = (uint8_t)((x + w - 1) >> 8); p[3] = (uint8_t)(x + w - 1);
-    esp_lcd_panel_io_tx_param(s_io, 0x2A, p, 4);          // CASET
+    cmdn(0x2A, p, 4);                                     // CASET
     p[0] = (uint8_t)(y >> 8); p[1] = (uint8_t)y;
     p[2] = (uint8_t)((y + h - 1) >> 8); p[3] = (uint8_t)(y + h - 1);
-    esp_lcd_panel_io_tx_param(s_io, 0x2B, p, 4);          // RASET
+    cmdn(0x2B, p, 4);                                     // RASET
 }
+#endif
 
 // RAMWR (0x2C) resets the write pointer to the window origin; the bands after it use RAMWR_CONTINUE (0x3C).
 static void push_band(const uint8_t *data, size_t bytes, bool first) {
-    esp_lcd_panel_io_tx_color(s_io, first ? 0x2C : 0x3C, data, bytes);
+    esp_lcd_panel_io_tx_color(s_io, pix_word(first ? 0x2C : 0x3C), data, bytes);
 }
 
+#if !BRD_LCD_AXS15231B
 static void set_colmod(int want12) {
     if (want12 == s_panel12) return;
     cmd1(0x3A, want12 ? 0x53 : 0x55);
     s_panel12 = want12;
 }
+#endif
+
+#if BRD_LCD_AXS15231B
+// ---- the AXS15231B: the whole picture, turned, from the top ----------------------------------------------------
+#define AXS_W 320                        // native portrait
+#define AXS_H 480
+static uint16_t *s_shadow = nullptr;     // what the panel shows, landscape s_pan_w x s_pan_h (PSRAM)
+static bool s_shadow_dirty = false;
+
+// Panel pixel (px, py), native portrait, shows landscape pixel (py, AXS_W - 1 - px): the landscape picture's top
+// runs down the panel's right edge.
+static void present(void) {
+    if (!s_shadow || !s_shadow_dirty) return;
+    s_shadow_dirty = false;
+    const int rowbytes = AXS_W * 2;
+    const int rows_per_band = BAND_BYTES / rowbytes;
+    // The whole panel as the window, RAMWR as a command of its own, and every band of pixels as RAMWR_CONTINUE:
+    // the way Arduino_GFX writes this panel.
+    static const uint8_t cols[4] = { 0, 0, (AXS_W - 1) >> 8, (AXS_W - 1) & 0xff };
+    static const uint8_t rows[4] = { 0, 0, (AXS_H - 1) >> 8, (AXS_H - 1) & 0xff };
+    cmdn(0x2A, cols, 4);                  // CASET
+    cmdn(0x2B, rows, 4);                  // RASET
+    cmd(0x2C);                            // RAMWR
+    for (int py0 = 0; py0 < AXS_H; py0 += rows_per_band) {
+        const int nrows = AXS_H - py0 < rows_per_band ? AXS_H - py0 : rows_per_band;
+        uint8_t *band = s_band[s_band_cur];
+        s_band_cur ^= 1;                  // the other one may still be in flight
+        uint8_t *d = band;
+        for (int py = py0; py < py0 + nrows; py++) {
+            const uint16_t *col = s_shadow + (size_t)(AXS_W - 1) * s_pan_w + py;
+            for (int px = 0; px < AXS_W; px++, col -= s_pan_w) {
+                const uint16_t c = *col;
+                d[0] = (uint8_t)(c >> 8);
+                d[1] = (uint8_t)c;
+                d += 2;
+            }
+        }
+        push_band(band, (size_t)nrows * rowbytes, false);
+    }
+}
+
+// Drawing goes to the shadow; present() sends it.
+static bool push_rect(int x, int y, int w, int h, const uint16_t *img, int stride, int use12) {
+    (void)use12;
+    if (!s_shadow || w <= 0 || h <= 0) return false;
+    for (int r = 0; r < h; r++) {
+        const int yy = y + r;
+        if (yy < 0 || yy >= s_pan_h) continue;
+        int x0 = x, n = w;
+        const uint16_t *src = img + (size_t)r * stride;
+        if (x0 < 0) { src -= x0; n += x0; x0 = 0; }
+        if (x0 + n > s_pan_w) n = s_pan_w - x0;
+        if (n > 0) memcpy(s_shadow + (size_t)yy * s_pan_w + x0, src, (size_t)n * 2);
+    }
+    s_shadow_dirty = true;
+    return true;
+}
+
+static void fill_rect(int x, int y, int w, int h, uint16_t colour) {
+    if (!s_shadow || w <= 0 || h <= 0) return;
+    for (int yy = y < 0 ? 0 : y; yy < y + h && yy < s_pan_h; yy++)
+        for (int xx = x < 0 ? 0 : x; xx < x + w && xx < s_pan_w; xx++) s_shadow[(size_t)yy * s_pan_w + xx] = colour;
+    s_shadow_dirty = true;
+}
+#else
+static inline void present(void) { }
+#endif
 
 // Two RGB565 pixels into three bytes of RGB444, RRRRGGGG BBBBRRRR GGGGBBBB. Lossless for the PC-98's 4-bit-per-
 // channel palette; only the shades the reduction invents are quantised.
@@ -184,6 +357,7 @@ static inline void pack565_row(const uint16_t *src, uint8_t *dst, int npx) {
     }
 }
 
+#if !BRD_LCD_AXS15231B
 static bool push_rect(int x, int y, int w, int h, const uint16_t *img, int stride, int use12) {
     if (!s_io || !s_band[0] || w <= 0 || h <= 0) return false;
     if (use12 && (w & 1)) use12 = 0;
@@ -233,6 +407,7 @@ static void fill_rect(int x, int y, int w, int h, uint16_t colour) {
         first = false;
     }
 }
+#endif
 
 // Reduction modes: 0 Max (brightest of the block: white-on-black text kept, black-on-white lost), 1 Average (both
 // polarities survive, as grey strokes), 2 Mid (midpoint of the darkest and brightest: more stroke contrast on thin
@@ -368,12 +543,12 @@ static void do_blit(const uint8_t *fb) {
         const int w = (s_pan_w < PC98_W) ? s_pan_w : PC98_W;
         const int h = (s_pan_h < PC98_H) ? s_pan_h : PC98_H;
         push_rect((s_pan_w - w) / 2, (s_pan_h - h) / 2, w, h, (const uint16_t *)fb, SRC_W, use12);
-        return;
+    } else if (s_img) {
+        reduce((const uint16_t *)fb, s_scale_mode);
+        push_rect((s_pan_w - s_dst_w) / 2, (s_pan_h - s_dst_h) / 2, s_dst_w, s_dst_h, s_img, s_dst_w, use12);
+        paint_lamps();
     }
-    if (!s_img) return;
-    reduce((const uint16_t *)fb, s_scale_mode);
-    push_rect((s_pan_w - s_dst_w) / 2, (s_pan_h - s_dst_h) / 2, s_dst_w, s_dst_h, s_img, s_dst_w, use12);
-    paint_lamps();
+    present();
 }
 
 // Jobs for the core-0 blit task. Core 1 posts, core 0 consumes; s_pend counts posted and unfinished jobs and is
@@ -450,16 +625,34 @@ extern "C" int lcd_pending(void) { return s_pend; }
 // ---- init ----------------------------------------------------------------------------------------------------------
 extern "C" bool lcd_init(void) {
     lcd_load_nvs();
+#if BRD_LCD_AXS15231B
+    s_panel_run = PANEL_AXS15231B;
+    if (s_spi_mhz[s_spi_idx] > 40) s_spi_idx = SPI_MHZ_DEFAULT;   // 40MHz is the AXS15231B's QSPI limit
+    gpio_set_direction((gpio_num_t)BRD_LCD_BL, GPIO_MODE_OUTPUT);
+    gpio_set_level((gpio_num_t)BRD_LCD_BL, 0);   // dark until the first black frame is on the glass
+#else
     s_panel_run = s_panel;
+#endif
     if (!s_panels[s_panel_run].has_rgb444) s_rgb444 = 0;
 
     spi_bus_config_t bus = {};
+#if BRD_LCD_AXS15231B
+    bus.data0_io_num    = BRD_LCD_D0;
+    bus.data1_io_num    = BRD_LCD_D1;
+    bus.data2_io_num    = BRD_LCD_D2;
+    bus.data3_io_num    = BRD_LCD_D3;
+#else
     bus.mosi_io_num     = BRD_LCD_MOSI;
     bus.miso_io_num     = -1;
-    bus.sclk_io_num     = BRD_LCD_SCLK;
     bus.quadwp_io_num   = -1;
     bus.quadhd_io_num   = -1;
+#endif
+    bus.sclk_io_num     = BRD_LCD_SCLK;
     bus.max_transfer_sz = BAND_BYTES + 64;
+#if BRD_LCD_AXS15231B
+    // The transfer-done interrupt on core 0, beside the blit task that waits for it (lcd_init runs on core 1).
+    bus.isr_cpu_id      = ESP_INTR_CPU_AFFINITY_0;
+#endif
     if (spi_bus_initialize((spi_host_device_t)BRD_LCD_HOST, &bus, SPI_DMA_CH_AUTO) != ESP_OK) {
         ets_printf("lcd: spi_bus_initialize FAIL\n");
         return false;
@@ -488,7 +681,18 @@ extern "C" bool lcd_init(void) {
     if (s_pan_h >= 300 && s_pan_w >= 480) { s_dst_w = 480; s_dst_h = 300; }
     else                                  { s_dst_w = 320; s_dst_h = 200; }
     build_spans();
+#if BRD_LCD_AXS15231B
+    s_shadow = (uint16_t *)heap_caps_calloc((size_t)s_pan_w * s_pan_h, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_shadow) {
+        ets_printf("lcd: shadow alloc FAIL\n");
+        return false;
+    }
     fill_rect(0, 0, s_pan_w, s_pan_h, 0x0000);
+    present();
+    gpio_set_level((gpio_num_t)BRD_LCD_BL, 1);
+#else
+    fill_rect(0, 0, s_pan_w, s_pan_h, 0x0000);
+#endif
     s_img = (uint16_t *)heap_caps_malloc((size_t)DST_W_MAX * DST_H_MAX * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_blit_q = xQueueCreate(2, sizeof(BlitJob));
     if (!s_img || !s_blit_q) {
@@ -498,6 +702,34 @@ extern "C" bool lcd_init(void) {
     xTaskCreatePinnedToCore(blit_task, "lcdblit", 4096, nullptr, 4, nullptr, 0);
     ets_printf("lcd: %s, picture %dx%d, spi=%dMHz, %s\n", s_panels[s_panel_run].name, s_dst_w, s_dst_h,
                s_spi_mhz[s_spi_idx], s_rgb444 ? "RGB444" : "RGB565");
+    return true;
+}
+
+// ---- touch ---------------------------------------------------------------------------------------------------------
+// A touch point, in the panel's native portrait coordinates, to the landscape picture's pixels (the turn present()
+// makes), and from there to the PC-98 screen through the picture's placement in the current scale mode. False for a
+// point in the margin.
+extern "C" void lcd_touch_to_ui(int tx, int ty, int *ux, int *uy) {
+    *ux = ty;
+    *uy = s_panels[s_panel_run].w - 1 - tx;
+}
+
+extern "C" bool lcd_panel_to_pc98(int tx, int ty, int *out_x, int *out_y) {
+    int ux, uy;
+    lcd_touch_to_ui(tx, ty, &ux, &uy);
+    if (s_scale_mode == SCALE_1X) {
+        const int w = (s_pan_w < PC98_W) ? s_pan_w : PC98_W;
+        const int h = (s_pan_h < PC98_H) ? s_pan_h : PC98_H;
+        const int x = ux - (s_pan_w - w) / 2, y = uy - (s_pan_h - h) / 2;
+        if (x < 0 || y < 0 || x >= w || y >= h) return false;
+        *out_x = x;
+        *out_y = y;
+        return true;
+    }
+    const int x = ux - (s_pan_w - s_dst_w) / 2, y = uy - (s_pan_h - s_dst_h) / 2;
+    if (x < 0 || y < 0 || x >= s_dst_w || y >= s_dst_h) return false;
+    *out_x = x * PC98_W / s_dst_w;
+    *out_y = y * PC98_H / s_dst_h;
     return true;
 }
 
@@ -634,6 +866,22 @@ extern "C" void lcd_ui_dot(int x, int y, uint16_t c) {
     dirty(y - 2, y + 3);
 }
 
+// Copy a w x h RGB565 picture (rows packed, stride w) onto the canvas at (x, y).
+extern "C" void lcd_ui_blit(int x, int y, int w, int h, const uint16_t *src) {
+    uint16_t *u = ui_canvas();
+    if (!u || !src) return;
+    for (int j = 0; j < h; j++) {
+        const int yy = y + j;
+        if (yy < 0 || yy >= s_pan_h) continue;
+        for (int i = 0; i < w; i++) {
+            const int xx = x + i;
+            if (xx < 0 || xx >= s_pan_w) continue;
+            u[yy * s_pan_w + xx] = src[j * w + i];
+        }
+    }
+    dirty(y < 0 ? 0 : y, y + h > s_pan_h ? s_pan_h : y + h);
+}
+
 extern "C" void lcd_menu_clear(void) {
     lcd_ui_fill(0, 0, s_pan_w, s_pan_h, s_menu_bg, 0);
     s_lamp_force = true;             // the panel is painted over: put the lamps back after
@@ -646,6 +894,7 @@ extern "C" void lcd_menu_flush(void) {
     int y0 = s_dirty_y0 < 0 ? 0 : s_dirty_y0;
     int y1 = s_dirty_y1 > s_pan_h ? s_pan_h : s_dirty_y1;
     push_rect(0, y0, s_pan_w, y1 - y0, s_ui + (size_t)y0 * s_pan_w, s_pan_w, s_rgb444);
+    present();
     s_dirty_y0 = 1 << 30;
     s_dirty_y1 = -1;
 }

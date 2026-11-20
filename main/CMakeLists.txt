@@ -1,11 +1,11 @@
 idf_component_register(
-    SRCS "main.cpp" "hostfile_sd.cpp" "platform_stubs.cpp" "lcd_spi.cpp" "usb_kbd.cpp" "audio_codec.cpp" "menu_disk.cpp" "fdd_ext.cpp" "screenshot.cpp" "bt_hid.cpp" "usb_msc.cpp" "usb_image.cpp" "sd_spi.cpp" "s3_stubs.cpp"
+    SRCS "main.cpp" "hostfile_sd.cpp" "platform_stubs.cpp" "lcd_spi.cpp" "usb_kbd.cpp" "audio_codec.cpp" "menu_disk.cpp" "fdd_ext.cpp" "screenshot.cpp" "bt_hid.cpp" "usb_msc.cpp" "usb_image.cpp" "sd_spi.cpp" "s3_stubs.cpp" "touch_axs.cpp"
     INCLUDE_DIRS "."
     # The compatible BIOS and font, built into the image rather than read off
     # the SD card. The card is still searched first when the menu names a file.
     EMBED_FILES "rom/PC98N.ROM" "rom/FONT_ESP.ROM" "rom/HDDROM.BIN"
     REQUIRES pc98core fatfs sdmmc esp_lcd usb driver nvs_flash esp_app_format esp_driver_i2s esp_driver_spi
-             esp_driver_uart esp_driver_gpio esp_psram esp_timer bt esp_hid
+             esp_driver_uart esp_driver_gpio esp_driver_i2c esp_psram esp_timer bt esp_hid
              espressif__usb_host_hid espressif__tinyusb
 )
 

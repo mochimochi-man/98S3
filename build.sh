@@ -7,7 +7,8 @@
 #
 # Usage:
 #   . $HOME/esp/esp-idf-v5.5/export.sh   # (optional; this script auto-sources if needed)
-#   ./build.sh
+#   ./build.sh            # ESP32-S3 DevKit + ST7789 / ST7796           -> build/
+#   ./build.sh jc3248     # Guition JC3248W535 (3.5" touch panel)         -> build_jc3248/
 set -e
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -31,4 +32,8 @@ case "$ver" in
     echo "         Build will likely fail." >&2 ;;
 esac
 
-idf.py build
+case "${1:-}" in
+  "")      idf.py build ;;
+  jc3248)  idf.py -B build_jc3248 -D SDKCONFIG=sdkconfig.jc3248                   -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.jc3248" build ;;
+  *)       echo "unknown board: $1 (none for the DevKit, or jc3248)" >&2; exit 1 ;;
+esac

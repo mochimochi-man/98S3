@@ -261,6 +261,22 @@ entry_0008:
 entry_main:
         cli
         cld
+        ; A program that left protected mode by resetting the CPU cleared SHUT0
+        ; (system port C bit 7) first and put its SS:SP at 0000:0404h, with the
+        ; place to go on next on that stack: set SHUT0/SHUT1 back and go there.
+        in      al, 0x35
+        test    al, 0x80
+        jnz     .cold
+        mov     al, 0x0f                ; SHUT0 = 1
+        out     0x37, al
+        mov     al, 0x0b                ; SHUT1 = 1
+        out     0x37, al
+        xor     ax, ax
+        mov     ds, ax
+        mov     ss, [0x0406]
+        mov     sp, [0x0404]
+        retf
+.cold:
         xor     ax, ax
         mov     ss, ax
         mov     sp, STACK_TOP
@@ -5661,7 +5677,7 @@ msw_default:
 ; NEC's floppy parameter tables, which 0:05F8 (2HD) and 0:05CC (2DD) point
 ; at: one table offset per unit, each table eight bytes per N = 0-3:
 ; MFM read/write EOT, GPL, MFM format SC, GPL, then the same for FM.
-; Software (MAKO-DOS for one) puts its own here for formats of its own.
+; Some software puts its own here for formats of its own.
 fdfmt_2hd:
         dw fdp_2hd, fdp_2hd, fdp_2hd, fdp_2hd
 fdp_2hd:

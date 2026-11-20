@@ -128,3 +128,10 @@ extern "C" bool sd_mount(void) {
 extern "C" sdmmc_card_t *sd_get_card(void) {
     return s_card;
 }
+
+// Run the card no faster than khz for a while; 0 goes back to the speed it was mounted at.
+extern "C" void sd_set_clock_khz(int khz) {
+    if (!s_card) return;
+    const int mounted = s_card->max_freq_khz;
+    sdspi_host_set_card_clk(s_card->host.slot, (uint32_t)(khz > 0 && khz < mounted ? khz : mounted));
+}

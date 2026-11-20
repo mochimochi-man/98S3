@@ -30,6 +30,14 @@ UINT16	*host_frame(int *width, int *height, int *stride);
 /* the mouse: buttons as the 8255 reads them (active low, 80h left, 20h right), and the motion since the last call */
 UINT8	host_mouse(SINT16 *dx, SINT16 *dy);
 
+/* an absolute pointer (a touch panel), placed through the DOS mouse driver (mouse.c):
+ * host_mouse_abs_fitted() - nonzero when the board has one;
+ * host_mouse_abs() - 1 with the position (PC-98 pixels) when a new one waits to be placed, 0 otherwise; asked each
+ * time software reads the driver's position, which also tells the board that the driver is in use.
+ * Both have weak defaults (none fitted) in mouse.c. */
+int	host_mouse_abs_fitted(void);
+int	host_mouse_abs(SINT16 *x, SINT16 *y);
+
 /* the joystick on the sound board's SSG port A: active low, FFh = nothing pressed */
 UINT8	host_joypad(void);
 

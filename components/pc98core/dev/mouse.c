@@ -26,6 +26,8 @@
 #include <io.h>
 #include <devices.h>
 #include <host.h>
+#include <memmap.h>
+#include <string.h>
 
 #define HC	0x80
 #define SXY	0x40
@@ -91,9 +93,74 @@ static void start_irq(void)
 	if (!ev_armed(EV_MOUSE)) ev_at(EV_MOUSE, (SINT32)(s.tick << s.rate), irq_event);
 }
 
+/* ---- absolute pointing through the DOS mouse driver ----
+ * The bus mouse only counts motion, and where the cursor is lives in the software.  Software that asks the mouse
+ * driver (INT 33h) for the position can still be given an absolute one: INT 33h is pointed at a stub that, when the
+ * position is read (AX=3) and the board has a new one, first has the driver set it (AX=4, CX/DX) and then passes the
+ * read on.  The driver moves its cursor there and the read returns it with the buttons as usual.  The stub sits at
+ * DF800h, in option ROM space the software cannot write; it asks for the position at port ABS_PORT, and its data
+ * (the driver's entry, the position) is at ABS_DATA.  Software that reads the bus mouse itself sees motion only. */
+#define ABS_SEG		0xdf80u
+#define ABS_AT		0xdf800u
+#define ABS_DATA	0x40u		/* +0 driver offset, +2 driver segment, +4 X, +6 Y */
+#define ABS_PORT	0x7fefu
+
+static const UINT8 s_stub[] = {
+	0x3d, 0x03, 0x00,			/* 00 cmp ax,3 */
+	0x75, 0x1f,				/* 03 jne 24 */
+	0x50,					/* 05 push ax */
+	0x52,					/* 06 push dx */
+	0xba, ABS_PORT & 0xff, ABS_PORT >> 8,	/* 07 mov dx,ABS_PORT */
+	0xec,					/* 0A in al,dx */
+	0x5a,					/* 0B pop dx */
+	0x84, 0xc0,				/* 0C test al,al */
+	0x74, 0x13,				/* 0E jz 23 */
+	0xb8, 0x04, 0x00,			/* 10 mov ax,4 */
+	0x2e, 0x8b, 0x0e, ABS_DATA + 4, 0x00,	/* 13 mov cx,cs:[X] */
+	0x2e, 0x8b, 0x16, ABS_DATA + 6, 0x00,	/* 18 mov dx,cs:[Y] */
+	0x9c,					/* 1D pushf */
+	0x2e, 0xff, 0x1e, ABS_DATA, 0x00,	/* 1E call far cs:[driver] */
+	0x58,					/* 23 pop ax */
+	0x2e, 0xff, 0x2e, ABS_DATA, 0x00,	/* 24 jmp far cs:[driver] */
+};
+
+int __attribute__((weak)) host_mouse_abs_fitted(void) { return 0; }
+int __attribute__((weak)) host_mouse_abs(SINT16 *x, SINT16 *y) { (void)x; (void)y; return 0; }
+
+static void put16(UINT32 a, UINT v) { mem[a] = (UINT8)v; mem[a + 1] = (UINT8)(v >> 8); }
+static UINT get16(UINT32 a) { return mem[a] | ((UINT)mem[a + 1] << 8); }
+
+static REG8 abs_r(UINT port)
+{
+	SINT16 x, y;
+
+	(void)port;
+	if (!host_mouse_abs(&x, &y)) return 0;
+	put16(ABS_AT + ABS_DATA + 4, (UINT16)x);
+	put16(ABS_AT + ABS_DATA + 6, (UINT16)y);
+	return 1;
+}
+
+/* once a frame: a driver that has taken INT 33h (anything but an empty vector or a bare IRET) gets the stub in front */
+static void abs_hook(void)
+{
+	const UINT off = get16(0x33 * 4), seg = get16(0x33 * 4 + 2);
+	const UINT32 lin = ((UINT32)seg << 4) + off;
+
+	if (seg == ABS_SEG && off == 0) return;
+	if ((seg | off) == 0 || lin >= 0xa0000u || mem[lin] == 0xcf) return;
+	memcpy(mem + ABS_AT, s_stub, sizeof(s_stub));
+	put16(ABS_AT + ABS_DATA, off);
+	put16(ABS_AT + ABS_DATA + 2, seg);
+	put16(0x33 * 4, 0);
+	put16(0x33 * 4 + 2, ABS_SEG);
+}
+
 void mouse_frame(void)
 {
 	SINT16 dx = 0, dy = 0;
+
+	if (host_mouse_abs_fitted()) abs_hook();
 
 	s.x.count += s.x.todo;
 	s.y.count += s.y.todo;
@@ -203,4 +270,16 @@ void mouse_bind(void)
 	io_port(0x7fdd, c_w, c_r);
 	io_port(0x7fdf, ctrl_w, NULL);
 	io_port(0xbfdb, rate_w, NULL);
+	io_port(ABS_PORT, NULL, abs_r);
+}
+
+/* ---- state save / load (state.c) ---- */
+#include <stateint.h>
+void mouse_state(SsCtx *c)
+{
+	SS_VAR(c, "MOUS", s);
+}
+void mouse_fns(const void **t)
+{
+	t[SF_MOUSE_IRQ] = (const void *)irq_event;
 }

@@ -570,3 +570,13 @@ uint8_t atapi_in(uint32_t port)
 	}
 	return 0xff;
 }
+
+/* ---- state save / load (state.c) ---- */
+#include <stateint.h>
+void atapi_state(SsCtx *c)
+{
+	/* the open disc (heap) stays as it is */
+	const size_t keep[1] = { offsetof(__typeof__(a), cd) };
+
+	ss_blk_keep(c, "ATPI", &a, sizeof(a), keep, 1);
+}

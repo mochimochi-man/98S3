@@ -19,6 +19,9 @@ extern "C" int ets_printf(const char *fmt, ...);
 #include "esp_heap_caps.h"
 #include "driver/gpio.h"
 #include "board_pins.h"                 // BRD_I2S_* (power-on anti-pop drives them low)
+#if BRD_TOUCH
+#include "touch_axs.h"                  // touch_set_offset(), from NVS
+#endif
 #include <nvs.h>
 #include <nvs_flash.h>
 
@@ -193,12 +196,11 @@ static void snd_task_start(void) {
 
 // ---- USB HID host (native USB-OTG in host mode) ----
 // The native USB port is EITHER a host (keyboard/mouse) OR the USB-Serial-JTAG
-// console — the S3 has one USB PHY and cannot do both. The board's only other
-// serial pins, UART0 43/44, are now the external I2S DAC's BCLK/LRC, so USB is
-// the only console left. Since bt_hid.cpp provides a BLE keyboard and mouse,
-// USB host is off and the console is back: CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG.
-// Flip this to 1 to trade the console back for USB HID input.
-#define ENABLE_USB_HOST   1
+// console — the S3 has one USB PHY and cannot do both. The DevKit has a USB-UART
+// bridge for the console, so its native port is the keyboard host; on the
+// JC3248W535 the USB-C socket is the native port and the only way in, so it
+// stays the console (board_pins.h, BRD_USB_HOST).
+#define ENABLE_USB_HOST   BRD_USB_HOST
 
 // Output via ets_printf: writes straight to the UART ROM routine, bypassing the
 // stdio/VFS layer (which crashed after the emulator ran). No %f support → integers.
@@ -411,6 +413,8 @@ static void emu_task(void *arg) {
     // whatever the software is actually doing. The default is x3; the menu
     // still goes up to x10.
     g_settings.clock_mul = 3;
+    // The VM's graphics GDC runs at 5MHz; the menu can change it.
+    g_settings.gdc_clock = GDC_CLK_5;
     // Extended (XMS) memory. 13MB is the most a PC-9801VX could take, and _MALLOC lands it in PSRAM -
     // the P4 has 32MB and about 24MB of it free at this point, so the old 1MB
     // (chosen when the S3's 8MB had to cover the frame buffers too) has no
@@ -520,6 +524,12 @@ static void emu_task(void *arg) {
                 line200_apply(v);
             if (nvs_get_u8(nh, "lamps", &v) == ESP_OK)
                 lcd_lamps_enable(v != 0);
+            if (nvs_get_u8(nh, "gdcclock", &v) == ESP_OK && v < GDC_CLK_COUNT)
+                g_settings.gdc_clock = v;
+#if BRD_TOUCH
+            if (nvs_get_u8(nh, "touchoff", &v) == ESP_OK)
+                touch_set_offset(v);
+#endif
             size_t len;
             len = sizeof(saved_hdd);
             {   // the CD-ROM image: the drive is fitted while one is chosen and still on the card

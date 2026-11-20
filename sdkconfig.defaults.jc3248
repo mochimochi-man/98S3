@@ -1,0 +1,10 @@
+# 98S3 on the Guition JC3248W535 (ESP32-S3 N16R8, AXS15231B 320x480 QSPI panel with touch).
+# Read after sdkconfig.defaults: ./build.sh jc3248
+CONFIG_PC98S3_BOARD_JC3248W535=y
+
+# The USB-C socket is the S3's own USB and the board has no USB-UART bridge: the console stays on the
+# USB-Serial-JTAG, which is also how it is flashed. No keyboard host on that port (board_pins.h, BRD_USB_HOST).
+CONFIG_ESP_CONSOLE_UART_DEFAULT=n
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+CONFIG_USJ_ENABLE_USB_SERIAL_JTAG=y

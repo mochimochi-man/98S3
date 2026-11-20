@@ -1,0 +1,17 @@
+menu "98S3"
+
+choice PC98S3_BOARD
+    prompt "Board"
+    default PC98S3_BOARD_DEVKIT
+    help
+        The board the firmware is built for (board_pins.h).
+
+config PC98S3_BOARD_DEVKIT
+    bool "ESP32-S3 N16R8 DevKit + ST7789 / ST7796 SPI panel"
+
+config PC98S3_BOARD_JC3248W535
+    bool "Guition JC3248W535 (AXS15231B 320x480 QSPI panel with touch)"
+
+endchoice
+
+endmenu
